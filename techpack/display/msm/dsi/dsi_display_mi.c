@@ -39,6 +39,33 @@
 
 static atomic64_t g_param = ATOMIC64_INIT(0);
 
+static char oled_pmic_id_str[4] = {0};
+static char oled_wp_info_str[32] = {0};
+static bool wp_info_cmdline_flag = 0;
+
+static int __init
+oled_pmic_id_setup(char *str)
+{
+	size_t count = ((strlen(str) >= sizeof(oled_pmic_id_str)) ?
+				sizeof(oled_pmic_id_str) - 1 : strlen(str));
+	strncpy(oled_pmic_id_str, str, count);
+
+	return 1;
+}
+__setup("androidboot.oled_pmic_id=", oled_pmic_id_setup);
+
+static int __init
+oled_wp_info_setup(char *str)
+{
+	size_t count = ((strlen(str) >= sizeof(oled_wp_info_str)) ?
+				sizeof(oled_wp_info_str) - 1 : strlen(str));
+	strncpy(oled_wp_info_str, str, count);
+	pr_info("androidboot.oled_wp=%s\n", oled_wp_info_str);
+	wp_info_cmdline_flag = 1;
+	return 1;
+}
+__setup("androidboot.oled_wp=", oled_wp_info_setup);
+
 int dsi_display_set_disp_param(struct drm_connector *connector,
 			u32 param_type)
 {
@@ -66,6 +93,157 @@ int dsi_display_set_disp_param(struct drm_connector *connector,
 	}
 
 	ret = dsi_panel_set_disp_param(display->panel, param_type);
+
+	return ret;
+}
+
+int dsi_display_get_disp_param(struct drm_connector *connector,
+			u32 *param_type)
+{
+	*param_type = (u32)atomic64_read(&g_param);
+	return 0;
+}
+
+int dsi_display_write_mipi_reg(struct drm_connector *connector,
+			char *buf)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+
+	if (!connector || !connector->encoder || !connector->encoder->bridge) {
+		pr_err("Invalid connector/encoder/bridge ptr\n");
+		return -EINVAL;
+	}
+
+	c_bridge = to_dsi_bridge(connector->encoder->bridge);
+	display = c_bridge->display;
+	if (!display || !display->panel) {
+		pr_err("Invalid display/panel ptr\n");
+		return -EINVAL;
+	}
+
+	return dsi_panel_write_mipi_reg(display->panel, buf);
+}
+
+ssize_t dsi_display_read_mipi_reg(struct drm_connector *connector,
+			char *buf)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+
+	if (!connector || !connector->encoder || !connector->encoder->bridge) {
+		pr_err("Invalid connector/encoder/bridge ptr\n");
+		return -EINVAL;
+	}
+
+	c_bridge = to_dsi_bridge(connector->encoder->bridge);
+	display = c_bridge->display;
+	if (!display || !display->panel) {
+		pr_err("Invalid display/panel ptr\n");
+		return -EINVAL;
+	}
+
+	return dsi_panel_read_mipi_reg(display->panel, buf);
+}
+
+ssize_t dsi_display_read_oled_pmic_id(struct drm_connector *connector,
+			char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%s\n", oled_pmic_id_str);
+}
+
+ssize_t dsi_display_read_panel_info(struct drm_connector *connector,
+			char *buf)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+	char *pname = NULL;
+	ssize_t ret = 0;
+
+	pname = dsi_display_get_cmdline_panel_info();
+	if (pname) {
+		ret = snprintf(buf, PAGE_SIZE, "panel_name=%s\n", pname);
+		kfree(pname);
+	} else {
+		if (!connector || !connector->encoder || !connector->encoder->bridge) {
+			pr_err("Invalid connector/encoder/bridge ptr\n");
+			return -EINVAL;
+		}
+
+		c_bridge = to_dsi_bridge(connector->encoder->bridge);
+		display = c_bridge->display;
+		if (!display || !display->panel) {
+			pr_err("Invalid display/panel ptr\n");
+			return -EINVAL;
+		}
+
+		if (display->name) {
+			pname = strrchr(display->name, ',');
+			if (pname && *pname)
+				ret = snprintf(buf, PAGE_SIZE, "panel_name=%s\n", ++pname);
+			else
+				ret = snprintf(buf, PAGE_SIZE, "panel_name=%s\n", display->name);
+		} else {
+			ret = snprintf(buf, PAGE_SIZE, "panel_name=%s\n", "null");
+		}
+	}
+
+	return ret;
+}
+
+ssize_t dsi_display_read_wp_info(struct drm_connector *connector,
+			char *buf)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+
+	if (wp_info_cmdline_flag) {
+		return snprintf(buf, PAGE_SIZE, "%s\n", oled_wp_info_str);
+	} else {
+		if (!connector || !connector->encoder || !connector->encoder->bridge) {
+			pr_err("Invalid connector/encoder/bridge ptr\n");
+			return -EINVAL;
+		}
+
+		c_bridge = to_dsi_bridge(connector->encoder->bridge);
+		display = c_bridge->display;
+		if (!display || !display->panel) {
+			pr_err("Invalid display/panel ptr\n");
+			return -EINVAL;
+		}
+
+		return dsi_panel_read_wp_info(display->panel, buf);
+	}
+}
+
+ssize_t dsi_display_read_dynamic_fps(struct drm_connector *connector,
+			char *buf)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+	struct dsi_display_mode *cur_mode = NULL;
+	ssize_t ret = 0;
+
+	if (!connector || !connector->encoder || !connector->encoder->bridge) {
+		pr_err("Invalid connector/encoder/bridge ptr\n");
+		return -EINVAL;
+	}
+
+	c_bridge = to_dsi_bridge(connector->encoder->bridge);
+	display = c_bridge->display;
+	if (!display || !display->panel) {
+		pr_err("Invalid display/panel ptr\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&display->display_lock);
+	cur_mode = display->panel->cur_mode;
+	if (cur_mode) {
+		ret = snprintf(buf, PAGE_SIZE, "%d\n", cur_mode->timing.refresh_rate);
+	} else {
+		ret = snprintf(buf, PAGE_SIZE, "%s\n", "null");
+	}
+	mutex_unlock(&display->display_lock);
 
 	return ret;
 }
@@ -114,4 +292,143 @@ int dsi_display_esd_irq_ctrl(struct dsi_display *display,
 	mutex_unlock(&display->display_lock);
 
 	return rc;
+}
+
+int dsi_display_set_doze_brightness(struct drm_connector *connector,
+			int doze_brightness)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+
+	if (!connector || !connector->encoder || !connector->encoder->bridge) {
+		pr_err("Invalid connector/encoder/bridge ptr\n");
+		return -EINVAL;
+	}
+
+	c_bridge = to_dsi_bridge(connector->encoder->bridge);
+	display = c_bridge->display;
+	if (!display || !display->panel) {
+		pr_err("Invalid display/panel ptr\n");
+		return -EINVAL;
+	}
+
+	return dsi_panel_set_doze_brightness(display->panel, doze_brightness, true);
+}
+
+ssize_t dsi_display_get_doze_brightness(struct drm_connector *connector,
+			char *buf)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+
+	if (!connector || !connector->encoder || !connector->encoder->bridge) {
+		pr_err("Invalid connector/encoder/bridge ptr\n");
+		return -EINVAL;
+	}
+
+	c_bridge = to_dsi_bridge(connector->encoder->bridge);
+	display = c_bridge->display;
+	if (!display || !display->panel) {
+		pr_err("Invalid display/panel ptr\n");
+		return -EINVAL;
+	}
+
+	return snprintf(buf, PAGE_SIZE, "%d\n",
+			display->panel->mi_cfg.doze_brightness_state);
+}
+
+ssize_t dsi_display_fod_get(struct drm_connector *connector, char *buf)
+{
+	struct dsi_display *display = NULL;
+	struct dsi_bridge *c_bridge = NULL;
+
+	if (!connector || !connector->encoder || !connector->encoder->bridge) {
+		pr_err("Invalid connector/encoder/bridge ptr\n");
+		return -EINVAL;
+	}
+
+	c_bridge = to_dsi_bridge(connector->encoder->bridge);
+	display = c_bridge->display;
+	if (!display || !display->panel) {
+		pr_err("Invalid display/panel ptr\n");
+		return -EINVAL;
+	}
+
+	return snprintf(buf, PAGE_SIZE, "%d\n", display->panel->mi_cfg.fod_ui_ready);
+}
+
+int dsi_display_set_thermal_hbm_disabled(struct drm_connector *connector,
+			bool thermal_hbm_disabled)
+{
+	struct sde_connector *c_conn = NULL;
+	struct dsi_display *display = NULL;
+
+	if (!connector) {
+		pr_err("invalid argument\n");
+		return -EINVAL;
+	}
+
+	c_conn = to_sde_connector(connector);
+	if (!c_conn->display) {
+		pr_err("invalid connector display\n");
+		return -EINVAL;
+	}
+
+	if (c_conn->connector_type != DRM_MODE_CONNECTOR_DSI) {
+		pr_err("unsupported connector (%s)\n", connector->name);
+		return -EINVAL;
+	}
+
+	display = (struct dsi_display *)c_conn->display;
+	if (!display->panel)
+		return -EINVAL;
+
+	display->panel->mi_cfg.thermal_hbm_disabled = thermal_hbm_disabled;
+	if (thermal_hbm_disabled) {
+		dsi_panel_set_disp_param(display->panel, DISPPARAM_SET_THERMAL_HBM_DISABLE);
+		if (display->panel->mi_cfg.hbm_enabled && display->panel->panel_initialized) {
+			dsi_panel_set_disp_param(display->panel, DISPPARAM_HBM_OFF | DISPPARAM_THERMAL_SET);
+			if (display->panel->mi_cfg.hbm_brightness)
+				dsi_panel_update_backlight(display->panel, 2047);
+		}
+	} else {
+		dsi_panel_set_disp_param(display->panel, DISPPARAM_CLEAR_THERMAL_HBM_DISABLE);
+		if (display->panel->mi_cfg.hbm_enabled && display->panel->panel_initialized) {
+			dsi_panel_set_disp_param(display->panel, DISPPARAM_HBM_ON | DISPPARAM_THERMAL_SET);
+			if (display->panel->mi_cfg.hbm_brightness)
+				dsi_panel_update_backlight(display->panel, display->panel->mi_cfg.last_bl_level);
+		}
+	}
+
+	return 0;
+}
+
+int dsi_display_get_thermal_hbm_disabled(struct drm_connector *connector,
+			bool *thermal_hbm_disabled)
+{
+	struct sde_connector *c_conn = NULL;
+	struct dsi_display *display = NULL;
+
+	if (!connector || !thermal_hbm_disabled) {
+		pr_err("invalid argument\n");
+		return -EINVAL;
+	}
+
+	c_conn = to_sde_connector(connector);
+	if (!c_conn->display) {
+		pr_err("invalid connector display\n");
+		return -EINVAL;
+	}
+
+	if (c_conn->connector_type != DRM_MODE_CONNECTOR_DSI) {
+		pr_err("unsupported connector (%s)\n", connector->name);
+		return -EINVAL;
+	}
+
+	display = (struct dsi_display *)c_conn->display;
+	if (!display->panel)
+		return -EINVAL;
+
+	*thermal_hbm_disabled = display->panel->mi_cfg.thermal_hbm_disabled;
+	return 0;
 }

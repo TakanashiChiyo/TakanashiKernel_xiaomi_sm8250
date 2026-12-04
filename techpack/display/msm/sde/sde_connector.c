@@ -1218,10 +1218,8 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 
 	mi_sde_connector_gir_fence(connector);
 
-	/* fingerprint hbm fence */
+	/* Stock MIUI drives FOD HBM through mi_fod_sync_info. */
 	_sde_connector_mi_dimlayer_hbm_fence(connector);
-
-	sde_connector_update_fod_hbm(connector);
 
 	rc = c_conn->ops.pre_kickoff(connector, c_conn->display, &params);
 

@@ -239,8 +239,20 @@ void migrate_to_reboot_cpu(void)
  *	Shutdown everything and perform a clean reboot.
  *	This is not safe to call in interrupt context.
  */
+static bool no_reboot;
+static int __init no_reboot_setup(char *s)
+{
+	no_reboot = true;
+	return 0;
+}
+__setup("no_reboot", no_reboot_setup);
+
 void kernel_restart(char *cmd)
 {
+	if (no_reboot) {
+		pr_emerg("reboot ignored (no_reboot): '%s'\n", cmd ? cmd : "");
+		return;
+	}
 	if (!cmd)
 		pr_emerg("Restarting system\n");
 	else

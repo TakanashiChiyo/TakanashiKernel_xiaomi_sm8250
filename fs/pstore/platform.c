@@ -480,9 +480,14 @@ static void pstore_unregister_kmsg(void)
 }
 
 #ifdef CONFIG_PSTORE_CONSOLE
+static bool pstore_no_console;
+
 static void pstore_console_write(struct console *con, const char *s, unsigned c)
 {
 	struct pstore_record record;
+
+	if (pstore_no_console)
+		return;
 
 	pstore_record_init(&record, psinfo);
 	record.type = PSTORE_TYPE_CONSOLE;
@@ -498,6 +503,13 @@ static struct console pstore_console = {
 	.flags	= CON_PRINTBUFFER | CON_ENABLED | CON_ANYTIME,
 	.index	= -1,
 };
+
+static int __init pstore_no_console_setup(char *str)
+{
+	pstore_no_console = true;
+	return 0;
+}
+__setup("pstore_no_console", pstore_no_console_setup);
 
 static void pstore_register_console(void)
 {

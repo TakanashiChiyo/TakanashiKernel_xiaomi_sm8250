@@ -1247,6 +1247,20 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 	down_read(&uts_sem);
 	memcpy(&tmp, utsname(), sizeof(tmp));
 	up_read(&uts_sem);
+
+	/*
+	 * Match the vendor kernel: report a recent release only for the
+	 * bpf loader / netd processes (every call), while all other
+	 * processes (including the hyper_bpfloader wrapper) keep the real
+	 * 4.19 release so they select the compatible program variants.
+	 */
+	if (!strncmp(current->comm, "bpfloader", 9) ||
+	    !strncmp(current->comm, "netbpfload", 10) ||
+	    !strncmp(current->comm, "netd", 4)) {
+		pr_info("uname: faking release for %s\n", current->comm);
+		strscpy(tmp.release, "5.15.207", sizeof(tmp.release));
+	}
+
 	if (copy_to_user(name, &tmp, sizeof(tmp)))
 		return -EFAULT;
 

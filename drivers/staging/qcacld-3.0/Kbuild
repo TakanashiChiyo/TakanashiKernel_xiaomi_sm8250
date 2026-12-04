@@ -26,6 +26,14 @@ WLAN_FW_API ?= $(WLAN_ROOT)/../fw-api/
 WLAN_PROFILE ?= default
 CONFIG_QCA_CLD_WLAN_PROFILE ?= $(WLAN_PROFILE)
 
+# Android.mk supplies this for chip-specific vendor firmware directories.
+# Preserve the same naming for the built-in QCA6390 driver.
+ifeq ($(KERNEL_BUILD), y)
+ifeq ($(CONFIG_CNSS_QCA6390), y)
+DYNAMIC_SINGLE_CHIP ?= qca6390
+endif
+endif
+
 ifeq ($(KERNEL_BUILD), n)
 ifneq ($(ANDROID_BUILD_TOP),)
       KERNEL_PATH_4.4 :=  $(shell python -c "import os.path; print(os.path.exists('$(ANDROID_BUILD_TOP)/kernel/msm-4.4'))")

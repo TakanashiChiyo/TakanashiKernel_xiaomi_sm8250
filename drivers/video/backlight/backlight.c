@@ -294,6 +294,51 @@ static void bl_device_release(struct device *dev)
 	kfree(bd);
 }
 
+/* MIUI soft backlight passes the logical level to the display HAL. */
+static ssize_t brightness_clone_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct backlight_device *bd = to_backlight_device(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 READ_ONCE(bd->props.brightness_clone));
+}
+
+static ssize_t brightness_clone_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct backlight_device *bd = to_backlight_device(dev);
+	char *envp[] = { "SOURCE=sysfs", NULL };
+	unsigned int level;
+	int rc;
+
+	rc = kstrtouint(buf, 0, &level);
+	if (rc)
+		return rc;
+	if (level > INT_MAX)
+		return -ERANGE;
+
+	mutex_lock(&bd->ops_lock);
+	WRITE_ONCE(bd->props.brightness_clone_backup, level);
+#ifndef CONFIG_THERMAL_DIMMING
+	level = min_t(unsigned int, level,
+			READ_ONCE(bd->thermal_brightness_clone_limit));
+#endif
+	WRITE_ONCE(bd->props.brightness_clone, level);
+	mutex_unlock(&bd->ops_lock);
+
+	kobject_uevent_env(&dev->kobj, KOBJ_CHANGE, envp);
+	sysfs_notify(&dev->kobj, NULL, "brightness_clone");
+	return count;
+}
+static DEVICE_ATTR_RW(brightness_clone);
+
+static struct attribute *soft_bl_attrs[] = {
+	&dev_attr_brightness_clone.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(soft_bl);
+
 static struct attribute *bl_device_attrs[] = {
 	&dev_attr_bl_power.attr,
 	&dev_attr_brightness.attr,
@@ -431,6 +476,9 @@ struct backlight_device *backlight_device_register(const char *name,
 	} else {
 		new_bd->props.type = BACKLIGHT_RAW;
 	}
+
+	if (!strcmp(name, "panel0-backlight"))
+		new_bd->dev.groups = soft_bl_groups;
 
 	rc = device_register(&new_bd->dev);
 	if (rc) {

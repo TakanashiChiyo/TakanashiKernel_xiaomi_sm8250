@@ -194,9 +194,14 @@ static int __nf_queue(struct sk_buff *skb, const struct nf_hook_state *state,
 		goto err;
 	}
 
+	/*
+	 * Bridge reinjection needs skb->dev in addition to state->in/out.
+	 * On IP output, skb->dev can alias a TCP retransmit rbnode instead
+	 * of a net_device, so it must not be referenced here.
+	 */
 	*entry = (struct nf_queue_entry) {
 		.skb	= skb,
-		.skb_dev = skb->dev,
+		.skb_dev = state->pf == NFPROTO_BRIDGE ? skb->dev : NULL,
 		.state	= *state,
 		.hook_index = index,
 		.size	= sizeof(*entry) + route_key_size,

@@ -105,7 +105,10 @@ int millet_sendto_user(struct task_struct *tsk, struct millet_data *data,
 	if (!atomic_read(&sk->has_init))
 		return RET_ERR;
 
-	if (!data || !MSG_VALID(data->msg_type)) {
+	if (!data || !TYPE_VALID(data->owner))
+		return RET_ERR;
+
+	if (!MSG_VALID(data->msg_type)) {
 		pr_err("%s:msg or  msg type is invalid! %d\n", __func__,
 		       data->msg_type);
 		return RET_ERR;
@@ -141,6 +144,10 @@ int millet_sendto_user(struct task_struct *tsk, struct millet_data *data,
 	if (millet_debug)
 		dump_send_msg(payload);
 
+	if (!monitor_port) {
+		kfree_skb(skb);
+		return -ENOTCONN;
+	}
 	ret = nlmsg_unicast(sk->sock, skb, monitor_port);
 	if (ret >= 0) {
 		if (millet_debug)
@@ -150,7 +157,7 @@ int millet_sendto_user(struct task_struct *tsk, struct millet_data *data,
 		return RET_ERR;
 	}
 
-	return RET_OK;
+	return 1; /* Distinguish delivery from a filtered no-op. */
 }
 
 int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *tsk,
@@ -165,8 +172,11 @@ int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *tsk,
 		return RET_ERR;
 	}
 
+	if (!atomic_read(&millet_sk.has_init))
+		return RET_ERR;
+
 	if (!millet_sk.mod[type].send_to) {
-		pr_err("mod %d send_to interface is NULL");
+		pr_err("mod %d send_to interface is NULL", type);
 		return RET_ERR;
 	}
 
@@ -200,7 +210,7 @@ static void recv_handler(struct sk_buff *skb)
 	}
 
 	uid = (*NETLINK_CREDS(skb)).uid.val;
-	if (uid > 1000) {
+	if (uid != 0 && uid != 1000) {
 		pr_err("uid: %d, permission denied\n", uid);
 		return;
 	}
@@ -214,13 +224,14 @@ static void recv_handler(struct sk_buff *skb)
 	}
 
 	nlh = nlmsg_hdr(skb);
-	if (nlh->nlmsg_len < NLMSG_SPACE(msglen)) {
+	if (nlh->nlmsg_len < NLMSG_SPACE(msglen) ||
+	    nlh->nlmsg_len > skb->len) {
 		pr_err("msg len err %d need %d\n", nlh->nlmsg_len,
 		       NLMSG_SPACE(msglen));
 		return;
 	}
 
-	from = nlh->nlmsg_pid;
+	from = NETLINK_CB(skb).portid;
 	payload = (struct millet_userconf *)NLMSG_DATA(nlh);
 	if (payload->src_port != MILLET_USER_ID) {
 		pr_err("src_port %x is not valid!\n", payload->src_port);
@@ -239,7 +250,7 @@ static void recv_handler(struct sk_buff *skb)
 
 	switch (payload->msg_type) {
 	case LOOPBACK_MSG: {
-		struct millet_data data;
+		struct millet_data data = { 0 };
 
 		data.msg_type = LOOPBACK_MSG;
 		data.owner = payload->owner;

@@ -34,6 +34,14 @@
 #include "binder_alloc.h"
 #include "binder_trace.h"
 
+#ifdef CONFIG_MILLET
+#include <linux/millet.h>
+#include <linux/sched/task.h>
+
+/* Returns a task reference; the caller must put_task_struct(). */
+extern struct task_struct *binder_buff_owner(struct binder_alloc *alloc);
+#endif
+
 struct list_lru binder_alloc_lru;
 
 static DEFINE_MUTEX(binder_alloc_mmap_lock);
@@ -430,6 +438,27 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 				alloc->pid, extra_buffers_size);
 		return ERR_PTR(-EINVAL);
 	}
+
+#ifdef CONFIG_MILLET
+	/* Divide first so the warning threshold cannot overflow size_t. */
+	if (is_async &&
+	    (size > alloc->free_async_space / WARN_AHEAD_MSGS ||
+	     alloc->free_async_space / WARN_AHEAD_MSGS - size <
+						 sizeof(struct binder_buffer) ||
+	     alloc->free_async_space < binder_warn_ahead_space)) {
+		struct millet_data data = { 0 };
+		struct task_struct *owner = binder_buff_owner(alloc);
+
+		if (owner) {
+			data.pri[0] = BINDER_BUFF_WARN;
+			data.mod.k_priv.binder.trans.dst_task = owner;
+			data.mod.k_priv.binder.trans.src_task = current;
+			data.mod.k_priv.binder.trans.caller_tid = task_pid_nr(current);
+			millet_sendmsg(BINDER_TYPE, owner, &data);
+			put_task_struct(owner);
+		}
+	}
+#endif
 
 	/* Pad 0-size buffers so they get assigned unique addresses */
 	size = max(size, sizeof(void *));

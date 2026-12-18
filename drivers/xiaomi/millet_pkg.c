@@ -156,7 +156,7 @@ static unsigned int pkg_ip4_in(void *priv, struct sk_buff *skb,
 			       const struct nf_hook_state *state)
 {
 	struct sock *sk;
-	struct millet_data data;
+	struct millet_data data = { 0 };
 	uid_t uid;
 	int found;
 	int protocol;
@@ -188,7 +188,7 @@ static unsigned int pkg_ip6_in(void *priv, struct sk_buff *skb,
 			       const struct nf_hook_state *state)
 {
 	struct sock *sk;
-	struct millet_data data;
+	struct millet_data data = { 0 };
 	unsigned int thoff = 0;
 	unsigned short frag_off = 0;
 	int protohdr;

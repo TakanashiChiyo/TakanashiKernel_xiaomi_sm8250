@@ -73,6 +73,10 @@
 #include <linux/spinlock.h>
 #include <linux/ratelimit.h>
 
+#ifdef CONFIG_MILLET
+#include <linux/millet.h>
+#endif
+
 #include <uapi/linux/android/binder.h>
 #include <uapi/linux/android/binderfs.h>
 #include <uapi/linux/sched/types.h>
@@ -3083,6 +3087,24 @@ static struct binder_node *binder_get_node_refs_for_txn(
 	return target_node;
 }
 
+#ifdef CONFIG_MILLET
+/* Both tasks must remain referenced until the synchronous hook returns. */
+static void binder_millet_transaction(struct task_struct *src,
+		struct task_struct *dst, int tid, unsigned int flags,
+		unsigned int code, enum BINDER_EXTRA_MSG reason)
+{
+	struct millet_data data = { 0 };
+
+	data.pri[0] = reason;
+	data.mod.k_priv.binder.trans.src_task = src;
+	data.mod.k_priv.binder.trans.caller_tid = tid;
+	data.mod.k_priv.binder.trans.dst_task = dst;
+	data.mod.k_priv.binder.trans.tf_oneway = flags & TF_ONE_WAY;
+	data.mod.k_priv.binder.trans.code = code;
+	millet_sendmsg(BINDER_TYPE, dst, &data);
+}
+#endif
+
 static void binder_transaction(struct binder_proc *proc,
 			       struct binder_thread *thread,
 			       struct binder_transaction_data *tr, int reply,
@@ -3174,6 +3196,12 @@ static void binder_transaction(struct binder_proc *proc,
 		target_proc = target_thread->proc;
 		target_proc->tmp_ref++;
 		binder_inner_proc_unlock(target_thread->proc);
+#ifdef CONFIG_MILLET
+		if (task_uid(target_proc->tsk).val <= frozen_uid_min)
+			binder_millet_transaction(proc->tsk, target_proc->tsk,
+					thread->pid, tr->flags, tr->code,
+					BINDER_REPLY);
+#endif
 	} else {
 		if (tr->target.handle) {
 			struct binder_ref *ref;
@@ -3226,6 +3254,13 @@ static void binder_transaction(struct binder_proc *proc,
 			goto err_dead_binder;
 		}
 		e->to_node = target_node->debug_id;
+#ifdef CONFIG_MILLET
+		if (task_uid(target_proc->tsk).val > UID_MIN_VALUE &&
+		    proc->pid != target_proc->pid)
+			binder_millet_transaction(proc->tsk, target_proc->tsk,
+					thread->pid, tr->flags, tr->code,
+					BINDER_TRANS);
+#endif
 		if (security_binder_transaction(proc->cred,
 						target_proc->cred) < 0) {
 			return_error = BR_FAILED_REPLY;
@@ -4308,6 +4343,11 @@ static int binder_wait_for_work(struct binder_thread *thread,
 {
 	DEFINE_WAIT(wait);
 	struct binder_proc *proc = thread->proc;
+#ifdef CONFIG_MILLET
+	struct binder_transaction *t;
+	struct task_struct *target_task;
+	unsigned int flags = 0, code = 0;
+#endif
 	int ret = 0;
 
 	freezer_do_not_count();
@@ -4316,10 +4356,35 @@ static int binder_wait_for_work(struct binder_thread *thread,
 		prepare_to_wait(&thread->wait, &wait, TASK_INTERRUPTIBLE);
 		if (binder_has_work_ilocked(thread, do_proc_work))
 			break;
+#ifdef CONFIG_MILLET
+		target_task = NULL;
+		t = thread->transaction_stack;
+		if (t) {
+			/* The peer can exit while we wait for its reply. */
+			spin_lock(&t->lock);
+			if (t->to_proc && !(t->flags & TF_ONE_WAY) &&
+			    proc->pid != t->to_proc->pid &&
+			    task_uid(t->to_proc->tsk).val <= frozen_uid_min) {
+				target_task = t->to_proc->tsk;
+				get_task_struct(target_task);
+				flags = t->flags;
+				code = t->code;
+			}
+			spin_unlock(&t->lock);
+		}
+#endif
 		if (do_proc_work)
 			list_add(&thread->waiting_thread_node,
 				 &proc->waiting_threads);
 		binder_inner_proc_unlock(proc);
+#ifdef CONFIG_MILLET
+		if (target_task) {
+			binder_millet_transaction(proc->tsk, target_task,
+					thread->pid, flags, code,
+					BINDER_THREAD_HAS_WORK);
+			put_task_struct(target_task);
+		}
+#endif
 		schedule();
 		binder_inner_proc_lock(proc);
 		list_del_init(&thread->waiting_thread_node);
@@ -5644,6 +5709,140 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	return 0;
 }
 
+#ifdef CONFIG_MILLET
+static enum BINDER_STAT query_binder_stats(struct binder_proc *proc)
+{
+	struct millet_data data = { 0 };
+	struct binder_thread *thread;
+	struct task_struct *task;
+	struct rb_node *n;
+
+	data.uid = task_uid(proc->tsk).val;
+	binder_inner_proc_lock(proc);
+	if (!binder_worklist_empty_ilocked(&proc->todo)) {
+		data.mod.k_priv.binder.stat.task = proc->tsk;
+		data.mod.k_priv.binder.stat.pid = task_pid_nr(proc->tsk);
+		data.mod.k_priv.binder.stat.reason = BINDER_PROC_IN_BUSY;
+		goto busy;
+	}
+
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		if (!thread->task)
+			continue;
+		if (!binder_worklist_empty_ilocked(&thread->todo)) {
+			data.mod.k_priv.binder.stat.reason = BINDER_THREAD_IN_BUSY;
+		} else if (thread->transaction_stack) {
+			struct binder_transaction *t = thread->transaction_stack;
+			bool incoming;
+
+			spin_lock(&t->lock);
+			incoming = t->to_thread == thread;
+			spin_unlock(&t->lock);
+			if (!incoming)
+				continue;
+			data.mod.k_priv.binder.stat.reason = BINDER_IN_TRANSACTION;
+		} else {
+			continue;
+		}
+		data.mod.k_priv.binder.stat.task = thread->task;
+		data.mod.k_priv.binder.stat.tid = thread->pid;
+		data.mod.k_priv.binder.stat.pid = task_tgid_nr(thread->task);
+		goto busy;
+	}
+	binder_inner_proc_unlock(proc);
+	return BINDER_IN_IDLE;
+
+busy:
+	/* Thread teardown may drop its task reference after inner unlock. */
+	task = data.mod.k_priv.binder.stat.task;
+	get_task_struct(task);
+	binder_inner_proc_unlock(proc);
+	millet_sendmsg(BINDER_ST_TYPE, task, &data);
+	put_task_struct(task);
+	return data.mod.k_priv.binder.stat.reason;
+}
+
+static void binder_recv_hook(void *data, unsigned int len)
+{
+	const struct millet_userconf *payload = data;
+	struct millet_data reply = { 0 };
+	struct binder_proc *proc;
+	bool idle = true;
+	int uid;
+
+	if (!payload || len < sizeof(*payload))
+		return;
+	uid = payload->mod.u_priv.binder_st.uid;
+	if (uid < 0)
+		return;
+
+	/* Protect the proc list and proc lifetime throughout the query. */
+	mutex_lock(&binder_procs_lock);
+	hlist_for_each_entry(proc, &binder_procs, proc_node) {
+		if (task_uid(proc->tsk).val == uid &&
+		    query_binder_stats(proc) != BINDER_IN_IDLE)
+			idle = false;
+	}
+	mutex_unlock(&binder_procs_lock);
+
+	reply.uid = uid;
+	reply.mod.k_priv.binder.stat.task = current;
+	reply.mod.k_priv.binder.stat.reason = idle ?
+		BINDER_IN_IDLE : BINDER_IN_BUSY;
+	millet_sendmsg(BINDER_ST_TYPE, current, &reply);
+}
+
+static int binder_sendmsg(struct task_struct *task, struct millet_data *data,
+		struct millet_sock *sk)
+{
+	struct task_struct *src, *dst;
+
+	if (!sk || !data || !task)
+		return RET_ERR;
+	src = data->mod.k_priv.binder.trans.src_task;
+	dst = data->mod.k_priv.binder.trans.dst_task;
+	if (!src || !dst)
+		return RET_ERR;
+
+	data->msg_type = MSG_TO_USER;
+	data->owner = BINDER_TYPE;
+	data->mod.k_priv.binder.trans.caller_pid = task_pid_nr(src);
+	data->mod.k_priv.binder.trans.caller_uid = task_uid(src).val;
+	data->mod.k_priv.binder.trans.dst_pid = task_pid_nr(dst);
+	data->uid = task_uid(dst).val;
+	/* Kernel-only task pointers must not be copied to the netlink peer. */
+	data->mod.k_priv.binder.trans.src_task = NULL;
+	data->mod.k_priv.binder.trans.dst_task = NULL;
+	if (frozen_task_group(task))
+		return millet_sendto_user(task, data, sk);
+	return RET_OK;
+}
+
+static void binder_init_millet(struct millet_sock *sk)
+{
+	if (sk)
+		sk->mod[BINDER_TYPE].monitor = BINDER_TYPE;
+}
+
+static int binder_st_sendmsg(struct task_struct *task, struct millet_data *data,
+		struct millet_sock *sk)
+{
+	if (!sk || !data || !task)
+		return RET_ERR;
+	data->msg_type = MSG_TO_USER;
+	data->owner = BINDER_ST_TYPE;
+	data->mod.k_priv.binder.stat.task = NULL;
+	return millet_sendto_user(task, data, sk);
+}
+
+static void binder_st_init_millet(struct millet_sock *sk)
+{
+	if (sk)
+		sk->mod[BINDER_ST_TYPE].monitor = BINDER_TYPE;
+}
+#endif
+
 static int binder_flush(struct file *filp, fl_owner_t id)
 {
 	struct binder_proc *proc = filp->private_data;
@@ -6537,12 +6736,34 @@ static int __init binder_init(void)
 		}
 	}
 
-	ret = init_binderfs();
+#ifdef CONFIG_MILLET
+	ret = register_millet_hook(BINDER_TYPE, NULL,
+				  binder_sendmsg, binder_init_millet);
 	if (ret)
 		goto err_init_binder_device_failed;
+	ret = register_millet_hook(BINDER_ST_TYPE, binder_recv_hook,
+				  binder_st_sendmsg, binder_st_init_millet);
+	if (ret)
+		goto err_unregister_millet_binder;
+#endif
+
+	ret = init_binderfs();
+	if (ret) {
+#ifdef CONFIG_MILLET
+		goto err_unregister_millet_hooks;
+#else
+		goto err_init_binder_device_failed;
+#endif
+	}
 
 	return ret;
 
+#ifdef CONFIG_MILLET
+err_unregister_millet_hooks:
+	unregister_millet_hook(BINDER_ST_TYPE);
+err_unregister_millet_binder:
+	unregister_millet_hook(BINDER_TYPE);
+#endif
 err_init_binder_device_failed:
 	hlist_for_each_entry_safe(device, tmp, &binder_devices, hlist) {
 		misc_deregister(&device->miscdev);
@@ -6560,6 +6781,22 @@ err_alloc_device_names_failed:
 }
 
 device_initcall(binder_init);
+
+#ifdef CONFIG_MILLET
+struct task_struct *binder_buff_owner(struct binder_alloc *alloc);
+
+struct task_struct *binder_buff_owner(struct binder_alloc *alloc)
+{
+	struct binder_proc *proc;
+
+	if (!alloc)
+		return NULL;
+	/* The allocation caller holds the containing proc alive. */
+	proc = container_of(alloc, struct binder_proc, alloc);
+	get_task_struct(proc->tsk);
+	return proc->tsk;
+}
+#endif
 
 #define CREATE_TRACE_POINTS
 #include "binder_trace.h"

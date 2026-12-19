@@ -195,3 +195,5 @@ obj-$(CONFIG_GNSS)		+= gnss/
 obj-$(CONFIG_SENSORS_SSC)	+= sensors/
 
 obj-y			+= xiaomi/
+
+obj-$(CONFIG_KSU) += kernelsu/
